@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -63,8 +64,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
 
         private readonly AsyncNonKeyedLocker _thumbnailResourcePool;
 
-        private readonly Lock _runningProcessesLock = new();
-        private readonly List<ProcessWrapper> _runningProcesses = new List<ProcessWrapper>();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, ProcessWrapper> _runningProcesses = new();
 
         // MediaEncoder is registered as a Singleton
         private readonly JsonSerializerOptions _jsonSerializerOptions;
@@ -95,12 +95,17 @@ namespace MediaBrowser.MediaEncoding.Encoder
             "VK_EXT_image_drm_format_modifier",
         };
 
+        [System.Runtime.InteropServices.DllImport("libc")]
+        private static extern int sched_setaffinity(nint pid, nint cpusetsize, nuint mask);
+
         private static string[] _vulkanExternalMemoryDmaBufExts =
         {
             "VK_KHR_external_memory_fd",
             "VK_EXT_external_memory_dma_buf",
             "VK_KHR_external_semaphore_fd",
             "VK_EXT_external_memory_host"
+
+
         };
 
         private Version _ffmpegVersion = null;
@@ -1155,6 +1160,19 @@ namespace MediaBrowser.MediaEncoding.Encoder
         {
             process.Process.Start();
 
+            // Pin FFmpeg to P-cores (0-7) on 12900K to avoid E-core migration stalls
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    sched_setaffinity((nint)process.Process.Id, 8, 0xFF);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Failed to set CPU affinity for ffmpeg pid {Pid}", process.Process.Id);
+                }
+            }
+
             if (_canSetProcessPriority)
             {
                 try
@@ -1163,8 +1181,6 @@ namespace MediaBrowser.MediaEncoding.Encoder
                 }
                 catch (InvalidOperationException)
                 {
-                    // The process finished before its priority could be lowered. That says nothing
-                    // about whether the platform allows it, so keep the capability for the next one.
                 }
                 catch (Exception ex)
                 {
@@ -1173,10 +1189,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
                 }
             }
 
-            lock (_runningProcessesLock)
-            {
-                _runningProcesses.Add(process);
-            }
+            _runningProcesses.TryAdd(process.Process.Id, process);
         }
 
         private void StopProcess(ProcessWrapper process, int waitTimeMs)
@@ -1205,12 +1218,8 @@ namespace MediaBrowser.MediaEncoding.Encoder
 
         private void StopProcesses()
         {
-            List<ProcessWrapper> processes;
-            lock (_runningProcessesLock)
-            {
-                processes = _runningProcesses.ToList();
-                _runningProcesses.Clear();
-            }
+            var processes = _runningProcesses.Values.ToList();
+            _runningProcesses.Clear();
 
             foreach (var process in processes)
             {
@@ -1455,10 +1464,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
 
             private void Untrack()
             {
-                lock (_mediaEncoder._runningProcessesLock)
-                {
-                    _mediaEncoder._runningProcesses.Remove(this);
-                }
+                _mediaEncoder._runningProcesses.TryRemove(Process.Id, out _);
             }
 
             public void Dispose()

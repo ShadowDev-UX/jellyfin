@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using CommandLine;
@@ -49,7 +50,7 @@ namespace Jellyfin.Server
         public const string LoggingConfigFileDefault = "logging.default.json";
 
         /// <summary>
-        /// The name of the logging configuration file containing the system-specific override settings.
+        /// The name of logging configuration file containing the system-specific override settings.
         /// </summary>
         public const string LoggingConfigFileSystem = "logging.json";
 
@@ -86,6 +87,11 @@ namespace Jellyfin.Server
         {
             _restoreFromBackup = options.RestoreArchive;
             _startTimestamp = Stopwatch.GetTimestamp();
+
+            // Performance tuning for 12900K / 32GB DDR5
+            GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+            ThreadPool.SetMinThreads(32, 100);
+
             ServerApplicationPaths appPaths = StartupHelpers.CreateApplicationPaths(options);
             appPaths.MakeSanityCheckOrThrow();
 
@@ -181,6 +187,11 @@ namespace Jellyfin.Server
                     .ConfigureWebHostDefaults(webHostBuilder =>
                     {
                         webHostBuilder.ConfigureWebHostBuilder(appHost, startupConfig, appPaths, _logger);
+                        webHostBuilder.ConfigureKestrel(k =>
+                        {
+                            k.Limits.MaxConcurrentConnections = 50;
+                            k.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(5);
+                        });
                         if (bool.TryParse(Environment.GetEnvironmentVariable("JELLYFIN_ENABLE_IIS"), out var iisEnabled) && iisEnabled)
                         {
                             _logger.LogCritical("UNSUPPORTED HOSTING ENVIRONMENT Microsoft Internet Information Services. The option to run Jellyfin on IIS is an unsupported and untested feature. Only use at your own discretion.");
@@ -312,7 +323,7 @@ namespace Jellyfin.Server
         /// Not intended to be used other then by jellyfin and its tests.
         /// </remarks>
         /// <param name="appPaths">Application Paths.</param>
-        /// <param name="startupConfig">Startup Config.</param>
+        /// <param name="startupConfig">Startup configuration.</param>
         /// <param name="startupOptions">The applications startup options.</param>
         /// <returns>A task.</returns>
         public static async Task ApplyStartupMigrationAsync(ServerApplicationPaths appPaths, IConfiguration startupConfig, StartupOptions startupOptions)
@@ -418,4 +429,4 @@ namespace Jellyfin.Server
             provider.DbContextFactory = factory;
         }
     }
-}
+}   

@@ -218,6 +218,13 @@ namespace MediaBrowser.Controller.MediaEncoding
             if (state.VideoType == VideoType.VideoFile)
             {
                 var hwType = encodingOptions.HardwareAccelerationType;
+                if (encodingOptions.EnableDualGpuPipeline
+                    && encodingOptions.EnableHardwareEncoding
+                    && _mediaEncoder.SupportsEncoder(hwEncoder + "_nvenc"))
+                {
+                    return hwEncoder + "_nvenc";
+                }
+
 
                 var codecMap = new Dictionary<HardwareAccelerationType, string>()
                 {
@@ -1140,6 +1147,11 @@ namespace MediaBrowser.Controller.MediaEncoding
                             filterDevArgs = GetFilterHwDeviceArgs(OpenclAlias);
                         }
                     }
+                }
+
+                if (options.EnableDualGpuPipeline && IsCudaFullSupported())
+                {
+                    args.Append(GetCudaDeviceArgs(0, "cu_enc"));
                 }
 
                 args.Append(filterDevArgs);
@@ -6305,12 +6317,64 @@ namespace MediaBrowser.Controller.MediaEncoding
         }
 
         /// <summary>
-        /// Gets the parameter of video processing filters.
+        /// Dual-GPU pipeline: QSV/VA-API decode + VPP, NVENC encode.
         /// </summary>
         /// <param name="state">Encoding state.</param>
         /// <param name="options">Encoding options.</param>
-        /// <param name="outputVideoCodec">Video codec to use.</param>
-        /// <returns>The video processing filters parameter.</returns>
+        /// <param name="vidEncoder">Video encoder to use.</param>
+        /// <returns>The tuple contains three lists: main, sub and overlay filters.</returns>
+        public (List<string> MainFilters, List<string> SubFilters, List<string> OverlayFilters) GetDualGpuVidFilterChain(
+            EncodingJobInfo state,
+            EncodingOptions options,
+            string vidEncoder)
+        {
+            var inW = state.VideoStream?.Width;
+            var inH = state.VideoStream?.Height;
+            var reqW = state.BaseRequest.Width;
+            var reqH = state.BaseRequest.Height;
+            var reqMaxW = state.BaseRequest.MaxWidth;
+            var reqMaxH = state.BaseRequest.MaxHeight;
+
+            var doVppTonemap = IsIntelVppTonemapAvailable(state, options);
+            var doDeint = IsDeinterlaceAvailable(state);
+
+            var rotation = state.VideoStream?.Rotation ?? 0;
+            var transposeDir = rotation == 0 ? string.Empty : GetVideoTransposeDirection(state);
+            var doVppTranspose = !string.IsNullOrEmpty(transposeDir);
+            var swapWAndH = Math.Abs(rotation) == 90;
+            var swpInW = swapWAndH ? inH : inW;
+            var swpInH = swapWAndH ? inW : inH;
+
+            var mainFilters = new List<string>();
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doVppTonemap));
+
+            var outFormat = doVppTonemap ? "p010" : "nv12";
+            var hwScaleFilter = GetHwScaleFilter("vpp", "qsv", outFormat, doVppTranspose && swapWAndH, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
+
+            if (doVppTranspose)
+            {
+                hwScaleFilter += $":transpose={transposeDir}";
+            }
+
+            if (doVppTonemap && !doDeint)
+            {
+                hwScaleFilter += ":tonemap=1";
+            }
+
+            if (doDeint)
+            {
+                mainFilters.Add("deinterlace_qsv=mode=2");
+            }
+
+            mainFilters.Add(hwScaleFilter);
+
+            mainFilters.Add("hwdownload");
+            mainFilters.Add("format=nv12");
+            mainFilters.Add("hwupload=derive_device=cuda:cu_enc");
+
+            return (mainFilters, null, null);
+        }
+
         public string GetVideoProcessingFilterParam(
             EncodingJobInfo state,
             EncodingOptions options,
@@ -6330,6 +6394,14 @@ namespace MediaBrowser.Controller.MediaEncoding
             List<string> subFilters;
             List<string> overlayFilters;
 
+            if (options.EnableDualGpuPipeline
+                && options.HardwareAccelerationType == HardwareAccelerationType.qsv
+                && IsCudaFullSupported())
+            {
+                (mainFilters, subFilters, overlayFilters) = GetDualGpuVidFilterChain(state, options, outputVideoCodec);
+            }
+            else
+            {
             (mainFilters, subFilters, overlayFilters) = options.HardwareAccelerationType switch
             {
                 HardwareAccelerationType.vaapi => GetVaapiVidFilterChain(state, options, outputVideoCodec),
@@ -6340,6 +6412,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 HardwareAccelerationType.rkmpp => GetRkmppVidFilterChain(state, options, outputVideoCodec),
                 _ => GetSwVidFilterChain(state, options, outputVideoCodec),
             };
+            }
 
             mainFilters?.RemoveAll(string.IsNullOrEmpty);
             subFilters?.RemoveAll(string.IsNullOrEmpty);

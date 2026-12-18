@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Concurrent;
+using System.Threading.Channels;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -18,9 +18,8 @@ public class TaskManager : ITaskManager
     /// <summary>
     /// The _task queue.
     /// </summary>
-    private readonly ConcurrentQueue<Tuple<Type, TaskOptions>> _taskQueue =
-        new ConcurrentQueue<Tuple<Type, TaskOptions>>();
 
+    private readonly System.Threading.Channels.Channel<(Type, TaskOptions)> _taskQueue;
     private readonly IApplicationPaths _applicationPaths;
     private readonly ILogger<TaskManager> _logger;
 
@@ -37,6 +36,12 @@ public class TaskManager : ITaskManager
         _logger = logger;
 
         ScheduledTasks = [];
+
+        _taskQueue = System.Threading.Channels.Channel.CreateBounded<(Type, TaskOptions)>(new System.Threading.Channels.BoundedChannelOptions(64)
+        {
+            FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait,
+            SingleReader = true
+        });
     }
 
     /// <inheritdoc />
@@ -124,13 +129,10 @@ public class TaskManager : ITaskManager
 
             _logger.LogDebug("Queuing task {Name}", type.Name);
 
-            lock (_taskQueue)
-            {
-                if (scheduledTask.State == TaskState.Idle)
+              if (scheduledTask.State == TaskState.Idle)
                 {
                     Execute(scheduledTask, new TaskOptions());
                 }
-            }
         }
     }
 
@@ -160,16 +162,13 @@ public class TaskManager : ITaskManager
 
         _logger.LogDebug("Queuing task {Name}", type.Name);
 
-        lock (_taskQueue)
+        if (task.State == TaskState.Idle)
         {
-            if (task.State == TaskState.Idle)
-            {
-                Execute(task, options);
-                return;
-            }
-
-            _taskQueue.Enqueue(new Tuple<Type, TaskOptions>(type, options));
+            Execute(task, options);
+            return;
         }
+
+        _taskQueue.Writer.TryWrite((type, options));
     }
 
     /// <inheritdoc />
@@ -237,26 +236,23 @@ public class TaskManager : ITaskManager
     /// </summary>
     private void ExecuteQueuedTasks()
     {
-        lock (_taskQueue)
+        var list = new List<(Type, TaskOptions)>();
+
+        while (_taskQueue.Reader.TryRead(out var item))
         {
-            var list = new List<Tuple<Type, TaskOptions>>();
-
-            while (_taskQueue.TryDequeue(out var item))
+            if (list.All(i => i.Item1 != item.Item1))
             {
-                if (list.All(i => i.Item1 != item.Item1))
-                {
-                    list.Add(item);
-                }
+                list.Add(item);
             }
+        }
 
-            foreach (var enqueuedType in list)
+        foreach (var (taskType, taskOptions) in list)
+        {
+            var scheduledTask = ScheduledTasks.First(t => t.ScheduledTask.GetType() == taskType);
+
+            if (scheduledTask.State == TaskState.Idle)
             {
-                var scheduledTask = ScheduledTasks.First(t => t.ScheduledTask.GetType() == enqueuedType.Item1);
-
-                if (scheduledTask.State == TaskState.Idle)
-                {
-                    Execute(scheduledTask, enqueuedType.Item2);
-                }
+                Execute(scheduledTask, taskOptions);
             }
         }
     }

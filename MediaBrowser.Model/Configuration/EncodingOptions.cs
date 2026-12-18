@@ -274,6 +274,10 @@ public class EncodingOptions
     /// Gets or sets a value indicating whether hardware encoding is enabled.
     /// </summary>
     public bool EnableHardwareEncoding { get; set; }
+    /// <summary>
+    /// Gets or value indicating whether the dual-GPU pipeline (QSV decode + NVENC encode) is enabled.
+    /// </summary>
+    public bool EnableDualGpuPipeline { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether HEVC encoding is enabled.

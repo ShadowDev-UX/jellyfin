@@ -623,10 +623,17 @@ public class ItemsController : BaseJellyfinApiController
             result = new QueryResult<BaseItem>(itemsArray);
         }
 
-        return new QueryResult<BaseItemDto>(
+        var queryResult = new QueryResult<BaseItemDto>(
             startIndex,
             result.TotalRecordCount,
             _dtoService.GetBaseItemDtos(result.Items, dtoOptions, user, skipVisibilityCheck: true));
+
+        if (queryResult.Items is BaseItemDto[] arr && arr.Length > 100)
+        {
+            return await WriteJsonDirectAsync(queryResult);
+        }
+
+        return queryResult;
     }
 
     /// <summary>

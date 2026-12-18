@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Net.Mime;
 using Jellyfin.Api.Results;
@@ -34,4 +36,15 @@ public class BaseJellyfinApiController : ControllerBase
     /// <returns>The <see cref="ActionResult{T}"/>.</returns>
     protected ActionResult<T> Ok<T>(T value)
         => new OkResult<T>(value);
+
+    /// <summary>
+    /// Writes a large payload directly to the response body, bypassing ObjectResult buffering.
+    /// </summary>
+    protected async Task<ActionResult<T>> WriteJsonDirectAsync<T>(T value, JsonSerializerOptions? options = null)
+    {
+        Response.ContentType = "application/json; charset=utf-8";
+        await JsonSerializer.SerializeAsync(Response.Body, value, options ?? JsonDefaults.Options);
+        await Response.Body.FlushAsync();
+        return Ok(value);
+    }
 }
